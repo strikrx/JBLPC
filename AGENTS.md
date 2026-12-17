@@ -58,7 +58,7 @@ TLV     = tag(2) | length(2) | value
 
 - In a GET reply or notify, the **first packet (index 0)** starts with a 2-byte status code; non-zero means error. Later packets of a multi-packet message have no status code. Reassemble by `packetIndex` until `packetCount` packets are in.
 - Single-packet messages have `count=01 index=00`. Long SETs (EQ) are split into chunks of `MaxPduSize - 15` bytes.
-- Other command IDs in the source (not used, some dangerous): `00 FF` factory reset (do not send), `01 01..04 01` OTA (do not send), `01 02` get analytics, `FF 02` clear analytics.
+- Other command IDs in the source (not used, some dangerous), as bytes on the wire: `FF 00` factory reset (do not send), `01 01` / `02 01` / `03 01` / `04 01` OTA start/data/stop/notify (do not send), `01 02` get analytics, `FF 02` clear analytics, `04 00` notification to device.
 - `01 DD` header ("forward") is for the charging case; not used for headphones.
 
 ### StatusLevel byte (`StatusLevelSize1Feature`, 1-byte value)

@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.RegularExpressions;
 using Windows.Foundation;
@@ -28,6 +29,13 @@ public class Program : Window
     GattDeviceService? service;
     GattCharacteristic? tx;
 
+    // Protocol 4 additions
+    readonly TextBlock battery = new() { Text = "Battery: --", VerticalAlignment = VerticalAlignment.Center, Margin = new(8, 0, 8, 0) };
+    readonly ComboBox eqBox = new() { MinWidth = 280, Margin = new(4), DisplayMemberPath = "Display" };
+    readonly ObservableCollection<P4.EqEntry> eqItems = new();
+    readonly P4.Reassembler rx = new();
+    readonly Dictionary<ushort, int> batt = new();
+
     [STAThread]
     static void Main() => new Application().Run(new Program());
 
@@ -51,6 +59,35 @@ public class Program : Window
         Button("Ambient Aware", () => Send("00 DD 02 00 01 00 0A 00 49 00 01 00 FF 19 00 01 00 FF"));
         Button("TalkThru",      () => Send("00 DD 02 00 01 00 0A 00 49 00 01 00 FF 1A 00 01 00 FF"));
         Button("ANC Off",       () => Send("00 DD 02 00 01 00 0A 00 49 00 01 00 7F 18 00 01 00 FF"));
+
+        // ---- Protocol 4 additions (derived from the decompiled app, see AGENTS.md) ----
+        bar.Children.Add(battery);
+        Button("Refresh Status", RequestStatus);
+        Button("HostType=1 (handshake)", () => SendFrames(P4.Set(P4.HostType, 0x01)));
+
+        // Spatial Sound (tag 0x22): value = (on << 7) | scene. Movie=1, Music=2, Game=3.
+        Button("Spatial Off",   () => SendFrames(P4.Set(P4.SpatialScene, P4.Level(false, 2))));
+        Button("Spatial Movie", () => SendFrames(P4.Set(P4.SpatialScene, P4.Level(true, 1))));
+        Button("Spatial Music", () => SendFrames(P4.Set(P4.SpatialScene, P4.Level(true, 2))));
+        Button("Spatial Game",  () => SendFrames(P4.Set(P4.SpatialScene, P4.Level(true, 3))));
+
+        // VoiceAware / Sidetone (tag 0x23): value = (on << 7) | level. Low=1, Mid=2, High=3.
+        Button("VoiceAware Off",  () => SendFrames(P4.Set(P4.Sidetone, P4.Level(false, 0))));
+        Button("VoiceAware Low",  () => SendFrames(P4.Set(P4.Sidetone, P4.Level(true, 1))));
+        Button("VoiceAware Mid",  () => SendFrames(P4.Set(P4.Sidetone, P4.Level(true, 2))));
+        Button("VoiceAware High", () => SendFrames(P4.Set(P4.Sidetone, P4.Level(true, 3))));
+
+        // Smart Audio / Video: no Normal/Audio/Video tag exists in the decompiled source.
+        // Read-only probe of the candidate tags; toggle the mode in the phone app and watch the RX lines.
+        Button("Probe Smart A/V (read)", () => SendFrames(P4.Get(P4.SmartSwitch, P4.HiRes, P4.SoundEffect, P4.AudioCodec)));
+
+        // EQ: presets are full band-data blobs, not single-byte values. Query them from the device, then replay one.
+        Button("Query EQ Presets", QueryEqPresets);
+        Button("Read EQ Current", () => SendFrames(P4.Set(P4.EqInfoQuery, 0xFF)));
+        Button("Read EQ Sequence", () => SendFrames(P4.Get(P4.EqSequence)));
+        eqBox.ItemsSource = eqItems;
+        bar.Children.Add(eqBox);
+        Button("Apply EQ", ApplyEq);
 
         var root = new DockPanel();
         DockPanel.SetDock(bar, Dock.Top);
@@ -210,7 +247,11 @@ public class Program : Window
             try
             {
                 c.ValueChanged += (sender, e) =>
-                    Log($"RX {sender.Uuid.ToString()[^4..]}: {BitConverter.ToString(e.CharacteristicValue.ToArray()).Replace('-', ' ')}");
+                {
+                    var data = e.CharacteristicValue.ToArray();
+                    Log($"RX {sender.Uuid.ToString()[^4..]}: {BitConverter.ToString(data).Replace('-', ' ')}");
+                    if (sender.Uuid == Notify) OnPacket(data);
+                };
                 var st = await Step($"WriteClientCharacteristicConfigurationDescriptorAsync({c.Uuid.ToString()[^4..]})",
                     () => c.WriteClientCharacteristicConfigurationDescriptorAsync(
                         GattClientCharacteristicConfigurationDescriptorValue.Notify));
@@ -220,6 +261,12 @@ public class Program : Window
         }
         tx = characteristics.First(c => c.Uuid == Write);
         Log("Ready.");
+        // Ask for battery / ANC / spatial / VoiceAware status. Runs in the background and can never fail the connection.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(500);
+            try { await RequestStatus(); } catch (Exception ex) { Log(ex.Message); }
+        });
     }
 
     async Task Send(string hex)
@@ -232,4 +279,90 @@ public class Program : Window
             () => target.WriteValueWithResultAsync(bytes.AsBuffer(), GattWriteOption.WriteWithoutResponse));
         Log($"Write: {result.Status}");
     }
+
+    // ---------------- Protocol 4 additions ----------------
+
+    // Sends frames one by one through the existing Send(), so every TX is logged.
+    async Task SendFrames(List<byte[]> frames)
+    {
+        foreach (var f in frames)
+        {
+            await Send(P4.Hex(f));
+            if (frames.Count > 1) await Task.Delay(30);
+        }
+    }
+
+    async Task RequestStatus()
+    {
+        if (service != null) Log($"ATT MTU (MaxPduSize): {service.Session.MaxPduSize}");
+        await SendFrames(P4.Get(P4.BatteryLeft, P4.BatteryRight, P4.Anc, P4.AmbientAware, P4.TalkThru,
+            P4.SpatialScene, P4.Sidetone));
+    }
+
+    // Asks the device for its built-in EQ categories one at a time: Off, Jazz, Vocal, Bass, Club, Studio, Extreme Bass.
+    async Task QueryEqPresets()
+    {
+        foreach (byte cat in new byte[] { 0, 1, 2, 3, 6, 7, 8 })
+        {
+            await SendFrames(P4.Set(P4.EqInfoQuery, cat));
+            await Task.Delay(400);
+        }
+    }
+
+    // Replays the selected EQ blob exactly as the device reported it.
+    async Task ApplyEq()
+    {
+        var item = await Dispatcher.InvokeAsync(() => eqBox.SelectedItem as P4.EqEntry);
+        if (item == null) { Log("Pick an EQ entry first (use Query EQ Presets / Read EQ Current / Read EQ Sequence)."); return; }
+        int chunk = Math.Max(8, (service?.Session.MaxPduSize ?? 23) - 15);
+        Log($"Applying EQ: {item.Display}, {item.Raw.Length} bytes, {chunk} payload bytes per frame");
+        await SendFrames(P4.Frames(P4.CmdSet, P4.Tlv(P4.EqInfo, item.Raw), chunk));
+    }
+
+    void OnPacket(byte[] data)
+    {
+        try
+        {
+            P4.Message? m;
+            lock (rx) m = rx.Feed(data);
+            if (m == null) return;
+            if (m.Note.Length > 0) Log($"   ! {m.Note}");
+            if (m.Status < 0) return;
+            if (m.Cmd == P4.CmdSet) { Log($"   > SET ack, status 0x{m.Status:X4}{(m.Status == 0 ? " (ok)" : " (error)")}"); return; }
+            if (m.Status != 0) { Log($"   ! response status code 0x{m.Status:X4}"); return; }
+            foreach (var (tag, value) in m.Tlvs)
+            {
+                Log($"   > {P4.Describe(tag, value)}");
+                OnTlv(tag, value);
+            }
+        }
+        catch (Exception ex) { Log($"parse error: {ex.Message}"); }
+    }
+
+    void OnTlv(ushort tag, byte[] v)
+    {
+        switch (tag)
+        {
+            case P4.BatteryLeft:
+            case P4.BatteryRight:
+                if (v.Length != 1) break;
+                batt[tag] = v[0] & 0x7F;
+                int pct = batt.TryGetValue(P4.BatteryLeft, out var l) ? l : batt[tag];
+                Dispatcher.BeginInvoke(() => battery.Text = $"Battery: {pct}%");
+                break;
+            case P4.EqInfo:
+                if (P4.ParseEqInfo(v) is { } one) AddEq(one);
+                break;
+            case P4.EqSequence:
+                foreach (var e in P4.ParseEqSequence(v)) AddEq(e);
+                break;
+        }
+    }
+
+    void AddEq(P4.EqEntry e) => Dispatcher.BeginInvoke(() =>
+    {
+        int i = eqItems.ToList().FindIndex(x => x.Category == e.Category && x.Index == e.Index);
+        if (i >= 0) eqItems[i] = e; else eqItems.Add(e);
+        if (eqBox.SelectedIndex < 0) eqBox.SelectedIndex = 0;
+    });
 }
