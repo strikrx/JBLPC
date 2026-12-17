@@ -79,12 +79,9 @@ public class Program : Window
         foreach (var info in known)
         {
             Log($"Paired candidate: {info.Name}");
-            try
-            {
-                var s = await GattDeviceService.FromIdAsync(info.Id);
-                if (s != null && await Open(await BluetoothLEDevice.FromIdAsync(s.Device.DeviceId))) return;
-            }
-            catch (Exception ex) { Log(ex.Message); }
+            try { if (await OpenPaired(info.Id)) return; }
+            catch (Exception ex) { Log(ex.ToString()); }
+            Reset();
         }
 
         Log("Scanning BLE for 15 s...");
@@ -113,22 +110,42 @@ public class Program : Window
         Log("No usable device found. Disconnect your phone, take the headphones out of and back into pairing mode, retry.");
     }
 
+    // Paired path: open only the JBL service, without enumerating any others first.
+    async Task<bool> OpenPaired(string id)
+    {
+        Reset();
+        service = await GattDeviceService.FromIdAsync(id, GattSharingMode.SharedReadAndWrite);
+        if (service == null) { Log("FromIdAsync returned null."); return false; }
+        device = await BluetoothLEDevice.FromIdAsync(service.Session.DeviceId.Id);
+        return await Setup();
+    }
+
+    // Scan path: ask for the JBL service only.
     async Task<bool> Open(BluetoothLEDevice? d)
     {
         if (d == null) return false;
         Reset();
         device = d;
-        var services = await d.GetGattServicesAsync(BluetoothCacheMode.Uncached);
-        Log($"{d.Name}: services {services.Status}: {string.Join(", ", services.Services.Select(s => s.Uuid))}");
-        service = services.Services.FirstOrDefault(s => s.Uuid == Service);
+        var result = await d.GetGattServicesForUuidAsync(Service, BluetoothCacheMode.Uncached);
+        Log($"{d.Name}: service lookup {result.Status}, {result.Services.Count} match(es)");
+        service = result.Services.FirstOrDefault();
         if (service == null)
         {
             Log("JBL command service not found; this model or connection may use another protocol.");
             return false;
         }
+        return await Setup();
+    }
+
+    async Task<bool> Setup()
+    {
+        if (device != null) Log($"Device access: {await device.RequestAccessAsync()}");
+        Log($"Service access: {await service!.RequestAccessAsync()}");
+        Log($"Service open: {await service.OpenAsync(GattSharingMode.SharedReadAndWrite)}");
 
         var chars = await service.GetCharacteristicsAsync(BluetoothCacheMode.Uncached);
         Log($"Characteristics {chars.Status}");
+        if (chars.Status != GattCommunicationStatus.Success) return false;
         foreach (var c in chars.Characteristics)
         {
             Log($"  {c.Uuid} [{c.CharacteristicProperties}]");
