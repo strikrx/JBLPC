@@ -47,10 +47,10 @@ public class Program : Window
             bar.Children.Add(b);
         }
         Button("Connect", Connect);
-        Button("ANC On",        () => Send("AA 91 07 10 01 01 02 00 03 00"));
-        Button("Ambient Aware", () => Send("AA 91 07 10 01 00 02 01 03 00"));
-        Button("TalkThru",      () => Send("AA 91 07 10 01 00 02 00 03 01"));
-        Button("ANC Off",       () => Send("AA 91 01 13"));
+        Button("ANC On",        () => Send("00 DD 02 00 01 00 0A 00 49 00 01 00 FF 18 00 01 00 FF"));
+        Button("Ambient Aware", () => Send("00 DD 02 00 01 00 0A 00 49 00 01 00 FF 19 00 01 00 FF"));
+        Button("TalkThru",      () => Send("00 DD 02 00 01 00 0A 00 49 00 01 00 FF 1A 00 01 00 FF"));
+        Button("ANC Off",       () => Send("00 DD 02 00 01 00 0A 00 49 00 01 00 7F 18 00 01 00 FF"));
 
         var root = new DockPanel();
         DockPanel.SetDock(bar, Dock.Top);
