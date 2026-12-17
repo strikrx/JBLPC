@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.RegularExpressions;
+using Windows.Foundation;
 using System.Windows;
 using System.Windows.Controls;
 using Windows.Devices.Bluetooth;
@@ -40,7 +41,7 @@ public class Program : Window
             b.Click += async (_, _) =>
             {
                 b.IsEnabled = false;
-                try { await action(); } catch (Exception ex) { Log(ex.ToString()); }
+                try { await Task.Run(action); } catch (Exception ex) { Log(ex.ToString()); }
                 b.IsEnabled = true;
             };
             bar.Children.Add(b);
@@ -71,18 +72,32 @@ public class Program : Window
         device?.Dispose(); device = null;
     }
 
+    // Logs before and after a WinRT call, and gives up after 5 seconds.
+    async Task<T> Step<T>(string name, Func<IAsyncOperation<T>> start)
+    {
+        Log($"-> {name}");
+        var cts = new CancellationTokenSource();
+        var task = Task.Run(() => start().AsTask(cts.Token));
+        if (await Task.WhenAny(task, Task.Delay(5000)) != task)
+        {
+            cts.Cancel();
+            // If it finishes late, release what it opened and observe any error.
+            _ = task.ContinueWith(t =>
+            {
+                if (t.IsCompletedSuccessfully) (t.Result as IDisposable)?.Dispose();
+                else _ = t.Exception;
+            });
+            throw new TimeoutException($"TIMEOUT after 5 s: {name}");
+        }
+        var value = await task;
+        Log($"<- {name}");
+        return value;
+    }
+
     async Task Connect()
     {
         Reset();
-        Log("Looking for paired devices with the JBL service...");
-        var known = await DeviceInformation.FindAllAsync(GattDeviceService.GetDeviceSelectorFromUuid(Service));
-        foreach (var info in known)
-        {
-            Log($"Paired candidate: {info.Name}");
-            try { if (await OpenPaired(info.Id)) return; }
-            catch (Exception ex) { Log(ex.ToString()); }
-            Reset();
-        }
+        if (await TryPaired()) return;
 
         Log("Scanning BLE for 15 s...");
         var found = new System.Collections.Concurrent.ConcurrentDictionary<ulong, BluetoothAddressType>();
@@ -104,69 +119,117 @@ public class Program : Window
         foreach (var (address, type) in found)
         {
             Log($"Trying {address:X12}");
-            try { if (await Open(await BluetoothLEDevice.FromBluetoothAddressAsync(address, type))) return; }
+            try
+            {
+                var d = await Step("FromBluetoothAddressAsync",
+                    () => BluetoothLEDevice.FromBluetoothAddressAsync(address, type));
+                if (await Open(d)) return;
+            }
             catch (Exception ex) { Log(ex.Message); }
         }
-        Log("No usable device found. Disconnect your phone, take the headphones out of and back into pairing mode, retry.");
-    }
-
-    // Paired path: open only the JBL service, without enumerating any others first.
-    async Task<bool> OpenPaired(string id)
-    {
+        if (await TryPaired()) return;
         Reset();
-        service = await GattDeviceService.FromIdAsync(id, GattSharingMode.SharedReadAndWrite);
-        if (service == null) { Log("FromIdAsync returned null."); return false; }
-        device = await BluetoothLEDevice.FromIdAsync(service.Session.DeviceId.Id);
-        return await Setup();
+        Log("Connection failed. See the last '->' or TIMEOUT line above.");
     }
 
-    // Scan path: ask for the JBL service only.
+    async Task<bool> TryPaired()
+    {
+        try
+        {
+            var known = await Step("FindAllAsync", () => DeviceInformation.FindAllAsync(
+                GattDeviceService.GetDeviceSelectorFromUuid(Service)));
+            Log($"{known.Count} paired candidate(s)");
+            foreach (var info in known)
+            {
+                Log($"Paired candidate: {info.Name}");
+                try
+                {
+                    Reset();
+                    service = await Step("GattDeviceService.FromIdAsync", () =>
+                        GattDeviceService.FromIdAsync(info.Id, GattSharingMode.SharedReadAndWrite));
+                    if (service != null && await Setup()) return true;
+                }
+                catch (Exception ex) { Log(ex.Message); }
+            }
+        }
+        catch (Exception ex) { Log(ex.Message); }
+        return false;
+    }
+
     async Task<bool> Open(BluetoothLEDevice? d)
     {
         if (d == null) return false;
         Reset();
         device = d;
-        var result = await d.GetGattServicesForUuidAsync(Service, BluetoothCacheMode.Uncached);
-        Log($"{d.Name}: service lookup {result.Status}, {result.Services.Count} match(es)");
+        var result = await Step("GetGattServicesForUuidAsync",
+            () => d.GetGattServicesForUuidAsync(Service, BluetoothCacheMode.Uncached));
+        Log($"Service lookup {result.Status}, {result.Services.Count} match(es)");
         service = result.Services.FirstOrDefault();
-        if (service == null)
-        {
-            Log("JBL command service not found; this model or connection may use another protocol.");
-            return false;
-        }
-        return await Setup();
+        return service != null && await Setup();
     }
 
     async Task<bool> Setup()
     {
-        if (device != null) Log($"Device access: {await device.RequestAccessAsync()}");
-        Log($"Service access: {await service!.RequestAccessAsync()}");
-        Log($"Service open: {await service.OpenAsync(GattSharingMode.SharedReadAndWrite)}");
+        var s = service!;
+        // Access and open results are informative; a failure here must not stop discovery.
+        try { Log($"Service access: {await Step("RequestAccessAsync", () => s.RequestAccessAsync())}"); }
+        catch (Exception ex) { Log(ex.Message); }
+        try { Log($"Service open: {await Step("OpenAsync", () => s.OpenAsync(GattSharingMode.SharedReadAndWrite))}"); }
+        catch (Exception ex) { Log(ex.Message); }
+        try
+        {
+            s.Session.MaintainConnection = true; // ask Windows to bring up and hold the BLE link
+            Log($"Session: {s.Session.SessionStatus}");
+        }
+        catch (Exception ex) { Log(ex.Message); }
 
-        var chars = await service.GetCharacteristicsAsync(BluetoothCacheMode.Uncached);
-        Log($"Characteristics {chars.Status}");
-        if (chars.Status != GattCommunicationStatus.Success) return false;
-        foreach (var c in chars.Characteristics)
+        foreach (var mode in new[] { BluetoothCacheMode.Cached, BluetoothCacheMode.Uncached })
+        {
+            try
+            {
+                var chars = await Step($"GetCharacteristicsAsync({mode})", () => s.GetCharacteristicsAsync(mode));
+                Log($"Characteristics {chars.Status}, count {chars.Characteristics.Count}");
+                if (chars.Status == GattCommunicationStatus.Success &&
+                    chars.Characteristics.Any(c => c.Uuid == Write))
+                {
+                    await Use(chars.Characteristics);
+                    return true;
+                }
+            }
+            catch (Exception ex) { Log(ex.Message); }
+        }
+        return false;
+    }
+
+    async Task Use(IReadOnlyList<GattCharacteristic> characteristics)
+    {
+        foreach (var c in characteristics)
         {
             Log($"  {c.Uuid} [{c.CharacteristicProperties}]");
-            if (c.Uuid == Write) tx = c;
             if (c.Uuid != Notify && c.Uuid != Raw) continue;
-            c.ValueChanged += (sender, e) =>
-                Log($"RX {sender.Uuid.ToString()[^4..]}: {BitConverter.ToString(e.CharacteristicValue.ToArray()).Replace('-', ' ')}");
-            var st = await c.WriteClientCharacteristicConfigurationDescriptorAsync(
-                GattClientCharacteristicConfigurationDescriptorValue.Notify);
-            Log($"  subscribe: {st}");
+            try
+            {
+                c.ValueChanged += (sender, e) =>
+                    Log($"RX {sender.Uuid.ToString()[^4..]}: {BitConverter.ToString(e.CharacteristicValue.ToArray()).Replace('-', ' ')}");
+                var st = await Step($"WriteClientCharacteristicConfigurationDescriptorAsync({c.Uuid.ToString()[^4..]})",
+                    () => c.WriteClientCharacteristicConfigurationDescriptorAsync(
+                        GattClientCharacteristicConfigurationDescriptorValue.Notify));
+                Log($"  subscribe: {st}");
+            }
+            catch (Exception ex) { Log(ex.Message); } // writes can still be tested without notifications
         }
-        Log(tx == null ? "Write characteristic missing." : "Ready.");
-        return tx != null;
+        tx = characteristics.First(c => c.Uuid == Write);
+        Log("Ready.");
     }
 
     async Task Send(string hex)
     {
-        if (tx == null) { Log("Not connected."); return; }
+        var target = tx;
+        if (target == null) { Log("Not connected."); return; }
         var bytes = Convert.FromHexString(hex.Replace(" ", ""));
         Log($"TX: {hex}");
-        var result = await tx.WriteValueWithResultAsync(bytes.AsBuffer(), GattWriteOption.WriteWithoutResponse);
+        var result = await Step("WriteValueWithResultAsync",
+            () => target.WriteValueWithResultAsync(bytes.AsBuffer(), GattWriteOption.WriteWithoutResponse));
         Log($"Write: {result.Status}");
     }
 }
